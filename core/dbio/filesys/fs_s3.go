@@ -146,7 +146,7 @@ func (fs *S3FileSysClient) Connect() (err error) {
 	endpoint := fs.GetProp("endpoint")
 
 	// via SSH tunnel
-	if sshTunnelURL := fs.GetProp("ssh_tunnel"); sshTunnelURL != "" {
+	if sshTunnelURL := fs.GetProp("ssh_tunnel"); sshTunnelURL != "" && fs.GetProp("ssh_tunnel_opened") != "true" {
 
 		endpointU, err := url.Parse(endpoint)
 		if err != nil {
@@ -176,6 +176,7 @@ func (fs *S3FileSysClient) Connect() (err error) {
 			scheme = "https"
 		}
 		fs.SetProp("endpoint", scheme+"://127.0.0.1:"+cast.ToString(localPort))
+		fs.SetProp("ssh_tunnel_opened", "true")
 	}
 
 	region := fs.GetProp("REGION", "DEFAULT_REGION")
@@ -263,16 +264,20 @@ func (fs *S3FileSysClient) Connect() (err error) {
 		)))
 	}
 
-	fs.awsConfig, err = config.LoadDefaultConfig(fs.Context().Ctx, configOptions...)
+	awsConfig, err := config.LoadDefaultConfig(fs.Context().Ctx, configOptions...)
 	if err != nil {
 		err = g.Error(err, "Could not load AWS configuration (did not provide ACCESS_KEY_ID/SECRET_ACCESS_KEY or default AWS profile).")
 		return
 	}
 
 	if role := fs.GetProp("ROLE_ARN"); role != "" {
-		stsSvc := sts.NewFromConfig(fs.awsConfig)
-		fs.awsConfig.Credentials = stscreds.NewAssumeRoleProvider(stsSvc, role)
+		stsSvc := sts.NewFromConfig(awsConfig)
+		awsConfig.Credentials = stscreds.NewAssumeRoleProvider(stsSvc, role)
 	}
+
+	fs.mux.Lock()
+	fs.awsConfig = awsConfig
+	fs.mux.Unlock()
 
 	return
 }
@@ -464,6 +469,11 @@ func (fs *S3FileSysClient) GetWriter(uri string) (writer io.Writer, err error) {
 		return
 	}
 
+	// Initialize S3 client every time before making PUT requests so credentials are up to date
+	if err := fs.Connect(); err != nil {
+		return nil, g.Error(err, "Failed to connect to S3")
+	}
+
 	// https://github.com/chanzuckerberg/s3parcp
 	PartSize := int64(os.Getpagesize()) * 1024 * 10
 	Concurrency := fs.getConcurrency()
@@ -508,6 +518,11 @@ func (fs *S3FileSysClient) Write(uri string, reader io.Reader) (bw int64, err er
 	key, err := fs.GetPath(uri)
 	if err != nil {
 		return
+	}
+
+	// Initialize S3 client every time before making PUT requests so credentials are up to date
+	if err := fs.Connect(); err != nil {
+		return 0, g.Error(err, "Failed to connect to S3")
 	}
 
 	svc := s3.NewFromConfig(fs.getConfig())

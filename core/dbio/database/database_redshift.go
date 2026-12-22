@@ -112,38 +112,6 @@ func (conn *RedshiftConn) getS3Props() []string {
 	return s3Props
 }
 
-func (conn *RedshiftConn) makeCopyCredentialString() (cred string) {
-
-	AwsID := conn.GetProp("AWS_ACCESS_KEY_ID")
-	AwsAccessKey := conn.GetProp("AWS_SECRET_ACCESS_KEY")
-	AwsSessionToken := conn.GetProp("AWS_SESSION_TOKEN")
-	AwsRole := conn.GetProp("AWS_ROLE_ARN")
-
-	template := ""
-
-	if AwsID != "" || AwsSessionToken != "" {
-		template = template + "\n" + `credentials 'aws_access_key_id={aws_access_key_id};aws_secret_access_key={aws_secret_access_key}`
-		if AwsSessionToken != "" {
-			template = template + ";token={aws_session_token}"
-		}
-		template += "'"
-	}
-
-	if AwsRole != "" {
-		template = template + "\n" + `iam_role '{aws_role_arn}'`
-	}
-
-	cred = g.R(
-		template,
-		"aws_access_key_id", AwsID,
-		"aws_secret_access_key", AwsAccessKey,
-		"aws_session_token", AwsSessionToken,
-		"aws_role_arn", AwsRole,
-	)
-
-	return strings.TrimSpace(cred)
-}
-
 // Unload unloads a query to S3
 func (conn *RedshiftConn) Unload(ctx *g.Context, fileFormat dbio.FileType, tables ...Table) (s3Path string, err error) {
 
@@ -151,10 +119,8 @@ func (conn *RedshiftConn) Unload(ctx *g.Context, fileFormat dbio.FileType, table
 		return "", g.Error("need to set AWS_BUCKET")
 	}
 
-	AwsID := conn.GetProp("AWS_ACCESS_KEY_ID")
-	AwsAccessKey := conn.GetProp("AWS_SECRET_ACCESS_KEY")
-	AwsRole := conn.GetProp("AWS_ROLE_ARN")
-	credentialExpr := conn.makeCopyCredentialString()
+	RedshiftIAMRole := conn.GetProp("REDSHIFT_IAM_ROLE")
+	credentialExpr := fmt.Sprintf("credentials 'aws_iam_role=%s'", RedshiftIAMRole)
 
 	// set format options based on fileformat
 	formatOptions := ""
@@ -213,9 +179,7 @@ func (conn *RedshiftConn) Unload(ctx *g.Context, fileFormat dbio.FileType, table
 
 			_, err = conn.Exec(unloadSQL)
 			if err != nil {
-				cleanSQL := strings.ReplaceAll(unloadSQL, AwsID, "*****")
-				cleanSQL = strings.ReplaceAll(cleanSQL, AwsAccessKey, "*****")
-				cleanSQL = strings.ReplaceAll(cleanSQL, AwsRole, "*****")
+				cleanSQL := unloadSQL
 				err = g.Error(err, fmt.Sprintf("SQL Error for %s:\n%s", s3PathPart, cleanSQL))
 				queryContext.CaptureErr(err)
 			}
@@ -304,6 +268,22 @@ func (conn *RedshiftConn) BulkExportFlow(table Table) (df *iop.Dataflow, err err
 		columns.Coerce(coerceCols, true, cc, tgtType)
 	}
 
+	if canRedshiftDirectS3Copy(conn, fileFormat) {
+		g.Debug("skipping S3 download for direct Redshift COPY from %s", s3Path)
+		df = iop.NewDataflowContext(unloadCtx.Ctx)
+		df.Columns = columns
+		df.Inferred = true
+		df.FsURL = s3Path
+		df.DirectCopy = true
+		df.Ready = true
+		df.Defer(func() {
+			if !cast.ToBool(os.Getenv("SLING_KEEP_TEMP")) {
+				filesys.Delete(fs, s3Path)
+			}
+		})
+		return
+	}
+
 	fs.SetProp("columns", g.Marshal(columns))
 	fs.SetProp("metadata", conn.GetProp("metadata"))
 
@@ -353,43 +333,49 @@ func (conn *RedshiftConn) BulkImportFlow(tableFName string, df *iop.Dataflow) (c
 		return 0, g.Error(err, "invalid column_typing")
 	}
 
-	if conn.GetProp("AWS_BUCKET") == "" {
-		return count, g.Error("Need to set 'AWS_BUCKET' to copy to redshift")
-	}
-
-	s3Path := fmt.Sprintf(
-		"s3://%s/%s/%s",
-		conn.GetProp("AWS_BUCKET"),
-		tempCloudStorageFolder,
-		tableFName,
-	)
-
-	// Prepare properties for S3 client
-	s3Props := conn.getS3Props()
-	s3Fs, err := filesys.NewFileSysClient(dbio.TypeFileS3, s3Props...)
-	if err != nil {
-		err = g.Error(err, "Could not get fs client for S3")
-		return
-	}
-
-	err = filesys.Delete(s3Fs, s3Path)
-	if err != nil {
-		return count, g.Error(err, "Could not Delete: "+s3Path)
-	}
-
-	df.Defer(func() {
-		if !cast.ToBool(os.Getenv("SLING_KEEP_TEMP")) {
-			filesys.Delete(s3Fs, s3Path)
+	var s3Path string
+	directCopy := df.DirectCopy && df.FsURL != ""
+	if directCopy {
+		s3Path = df.FsURL
+		g.Info("copying directly from unloaded s3 path to redshift: %s", s3Path)
+	} else {
+		if conn.GetProp("AWS_BUCKET") == "" {
+			return count, g.Error("Need to set 'AWS_BUCKET' to copy to redshift")
 		}
-	}) // cleanup
 
-	g.Info("writing to s3 for redshift import")
-	s3Fs.SetProp("null_as", `\N`)
-	bw, err := filesys.WriteDataflow(s3Fs, df, s3Path)
-	if err != nil {
-		return df.Count(), g.Error(err, "error writing to s3")
+		s3Path = fmt.Sprintf(
+			"s3://%s/%s/%s",
+			conn.GetProp("AWS_BUCKET"),
+			tempCloudStorageFolder,
+			tableFName,
+		)
+
+		// Prepare properties for S3 client
+		s3Props := conn.getS3Props()
+		s3Fs, err := filesys.NewFileSysClient(dbio.TypeFileS3, s3Props...)
+		if err != nil {
+			return count, g.Error(err, "Could not get fs client for S3")
+		}
+
+		err = filesys.Delete(s3Fs, s3Path)
+		if err != nil {
+			return count, g.Error(err, "Could not Delete: "+s3Path)
+		}
+
+		df.Defer(func() {
+			if !cast.ToBool(os.Getenv("SLING_KEEP_TEMP")) {
+				filesys.Delete(s3Fs, s3Path)
+			}
+		}) // cleanup
+
+		g.Info("writing to s3 for redshift import")
+		s3Fs.SetProp("null_as", `\N`)
+		bw, err := filesys.WriteDataflow(s3Fs, df, s3Path)
+		if err != nil {
+			return df.Count(), g.Error(err, "error writing to s3")
+		}
+		g.Debug("total written: %s to %s", humanize.Bytes(cast.ToUint64(bw)), s3Path)
 	}
-	g.Debug("total written: %s to %s", humanize.Bytes(cast.ToUint64(bw)), s3Path)
 
 	// Close and re-establish connection to Redshift to avoid timeout
 	connectTime := cast.ToTime(conn.GetProp("connect_time"))
@@ -405,6 +391,10 @@ func (conn *RedshiftConn) BulkImportFlow(tableFName string, df *iop.Dataflow) (c
 	_, err = conn.CopyFromS3(tableFName, s3Path, df.Columns)
 	if err != nil {
 		return df.Count(), g.Error(err, "error copying into redshift from s3")
+	}
+
+	if directCopy {
+		return conn.getLastCopyCount(tableFName), nil
 	}
 
 	return df.Count(), nil
@@ -435,15 +425,8 @@ func (conn *RedshiftConn) GenerateMergeSQLWithStrategy(srcTable string, tgtTable
 
 // CopyFromS3 uses the COPY INTO Table command from AWS S3
 func (conn *RedshiftConn) CopyFromS3(tableFName, s3Path string, columns iop.Columns) (count uint64, err error) {
-	AwsID := conn.GetProp("AWS_ACCESS_KEY_ID")
-	AwsAccessKey := conn.GetProp("AWS_SECRET_ACCESS_KEY")
-	AwsSessionToken := conn.GetProp("AWS_SESSION_TOKEN")
-	if (AwsID == "" || AwsAccessKey == "") && (AwsSessionToken == "") {
-		err = g.Error("Need to set 'AWS_ACCESS_KEY_ID' and 'AWS_SECRET_ACCESS_KEY' or 'AWS_SESSION_TOKEN' to copy to redshift from S3")
-		return
-	}
-	credentialExpr := conn.makeCopyCredentialString()
-
+	RedshiftIAMRole := conn.GetProp("REDSHIFT_IAM_ROLE")
+	credentialExpr := fmt.Sprintf("credentials 'aws_iam_role=%s'", RedshiftIAMRole)
 	tgtColumns := conn.Template().QuoteNames(columns.Names()...)
 
 	g.Debug("copying into redshift from s3")
@@ -515,4 +498,42 @@ func (conn *RedshiftConn) OptimizeTable(table *Table, newColumns iop.Columns, is
 	// the COPY statement does not work.
 	// need to drop the table and recreate it. TODO:
 	return false, nil
+}
+
+// canRedshiftDirectS3Copy returns true when a Redshift UNLOAD CSV on S3 can be
+// loaded directly by a target Redshift COPY without streaming rows through Go.
+func canRedshiftDirectS3Copy(conn *RedshiftConn, fileFormat dbio.FileType) bool {
+	if conn.GetProp("target_type") != string(dbio.TypeDbRedshift) {
+		return false
+	}
+	if fileFormat != dbio.FileTypeCsv {
+		return false
+	}
+	if conn.GetProp("transforms") != "" || conn.GetProp("has_state_update_key") == "true" {
+		return false
+	}
+	if os.Getenv("SLING_CHECKSUM_ROWS") != "" {
+		return false
+	}
+	if mdStr := conn.GetProp("METADATA"); mdStr != "" {
+		var md iop.Metadata
+		if err := g.Unmarshal(mdStr, &md); err == nil {
+			if md.StreamURL.Key != "" || md.SyncedAt.Key != "" || md.SyncedOp.Key != "" ||
+				md.SyncedSeq.Key != "" || md.RowNum.Key != "" || md.RowID.Key != "" || md.ExecID.Key != "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (conn *RedshiftConn) getLastCopyCount(tableFName string) uint64 {
+	data, err := conn.Query("select pg_last_copy_count()")
+	if err == nil && len(data.Rows) > 0 && len(data.Rows[0]) > 0 {
+		return cast.ToUint64(data.Rows[0][0])
+	}
+	if tCnt, err := conn.GetCount(tableFName); err == nil && tCnt >= 0 {
+		return cast.ToUint64(tCnt)
+	}
+	return 0
 }

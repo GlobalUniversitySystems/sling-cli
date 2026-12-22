@@ -35,7 +35,7 @@ core:
     COPY {tgt_table} ({tgt_columns})
     from '{s3_path}'
     {credential_expr}
-    CSV delimiter ',' EMPTYASNULL BLANKSASNULL GZIP IGNOREHEADER 1 DATEFORMAT 'auto' TIMEFORMAT 'auto'
+    CSV delimiter ',' EMPTYASNULL BLANKSASNULL TRUNCATECOLUMNS GZIP IGNOREHEADER 1 DATEFORMAT 'auto' TIMEFORMAT 'auto'
   copy_to_s3: |
     unload ('{sql}')   
     to '{s3_path}'
@@ -740,21 +740,21 @@ native_type_map:
 
 general_type_map:
   bigint: bigint
-  binary: "varchar(65535)"
-  bool: bool
+  binary: SUPER
+  bool: boolean
   date: date
   datetime: timestamp
-  decimal: "decimal(,)"
+  decimal: "double precision"
   float: "double precision"
   integer: integer
-  json: "varchar(65535)"
-  smallint: smallint
-  string: "varchar()"
-  text: "varchar(65535)"
-  time: "varchar(65535)"
+  json: SUPER
+  smallint: integer
+  string: "varchar(max)"
+  text: "varchar(max)"
+  time: varchar
   timestamp: timestamp
   timestampz: timestamptz
-  timez: "varchar(65535)"
+  timez: varchar
   uuid: "varchar(36)"
 
 # Schema migration: default value translation between native and generalized forms

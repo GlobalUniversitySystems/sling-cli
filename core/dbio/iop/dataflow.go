@@ -25,6 +25,7 @@ type Dataflow struct {
 	Ready           bool
 	Inferred        bool
 	FsURL           string
+	DirectCopy      bool
 	OnColumnChanged func(col Column) error
 	OnColumnAdded   func(col Column) error
 	readyChn        chan struct{}

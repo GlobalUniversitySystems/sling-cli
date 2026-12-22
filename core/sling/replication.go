@@ -1467,6 +1467,7 @@ func SetStreamDefaults(name string, stream *ReplicationStreamConfig, replication
 	defaultSet := map[string]func(){
 		"mode":        func() { stream.Mode = replicationCfg.Defaults.Mode },
 		"object":      func() { stream.Object = replicationCfg.Defaults.Object },
+		"description": func() { stream.Description = replicationCfg.Defaults.Description },
 		"select":      func() { stream.Select = replicationCfg.Defaults.Select },
 		"files":       func() { stream.Files = replicationCfg.Defaults.Files },
 		"where":       func() { stream.Where = replicationCfg.Defaults.Where },

@@ -856,9 +856,9 @@ func (cfg *Config) Prepare() (err error) {
 
 	// validate transform
 	if transforms := cfg.Transforms; transforms != nil {
-		if _, err = iop.ParseStageTransforms(transforms); err != nil {
-			return g.Error(err, "could not parse transforms")
-		}
+		// if _, err = iop.ParseStageTransforms(transforms); err != nil {
+		// 	return g.Error(err, "could not parse transforms")
+		// }
 	}
 
 	// done
@@ -976,6 +976,15 @@ func (cfg *Config) FormatTargetObjectName() (err error) {
 	// set on ReplicationStream
 	if cfg.ReplicationStream != nil {
 		cfg.ReplicationStream.Object = cfg.Target.Object
+
+		// render description with stream variables (e.g. {stream_table})
+		if cfg.ReplicationStream.Description != "" {
+			renderedDesc, err := cfg.evaluator.RenderString(cfg.ReplicationStream.Description, m)
+			if err != nil {
+				return g.Error(err, "could not render stream description")
+			}
+			cfg.ReplicationStream.Description = renderedDesc
+		}
 	}
 
 	return nil

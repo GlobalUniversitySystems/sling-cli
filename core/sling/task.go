@@ -550,6 +550,10 @@ func (t *TaskExecution) getSourceOptionsMap() (options map[string]any) {
 	// set target type for column casing, name length validation
 	options["target_type"] = string(t.Config.TgtConn.GetType())
 
+	if t.hasStateWithUpdateKey() {
+		options["has_state_update_key"] = "true"
+	}
+
 	return
 }
 

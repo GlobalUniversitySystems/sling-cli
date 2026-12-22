@@ -71,7 +71,7 @@ snowflake:
 redshift:
   title: 'Redshift'
   kind: database
-  required: ["host", "port", "database", "username", 'aws_bucket', 'aws_access_key_id', 'aws_secret_access_key']
+  required: ["host", "port", "database", "username", 'aws_bucket', 'redshift_iam_role']
   url_template: 'redshift://{username}:{password}@{host}:{port}/{database}?sslmode={sslmode}'
   properties:
     database:
@@ -101,15 +101,10 @@ redshift:
       type: text
       title: Bucket name
       description: The name of the S3 Bucket for Bulk Loading
-    aws_access_key_id:
+    redshift_iam_role:
       type: text
-      title: AWS Access Key
-      description: The AWS Access Key ID to access the bucket for Bulk Loading
-    aws_secret_access_key:
-      type: text
-      title: AWS Secret Key
-      description: The AWS Secret Key to access the bucket for Bulk Loading
-      secret: true
+      title: Redshift IAM role
+      description: IAM role associated with the Redshift Cluster
 
 postgres:
   title: 'Postges'

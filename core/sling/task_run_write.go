@@ -283,6 +283,9 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 		// Apply schema migration attributes (foreign keys, indexes)
 		applySchemaAttributes(cfg, tgtConn, targetTable, df.Columns)
 
+		// Apply table comment from stream description (e.g. for Redshift)
+		applyTableComment(cfg, tgtConn, targetTable)
+
 		df.Close()
 		t.SetProgress("created table definition %s with %d columns", targetTable.FullName(), len(sampleData.Columns))
 		setStage("6 - closing")
@@ -467,6 +470,9 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 	// Apply schema migration attributes (foreign keys, indexes) after commit
 	applySchemaAttributes(cfg, tgtConn, targetTable, df.Columns)
 
+	// Apply table comment from stream description (e.g. for Redshift)
+	applyTableComment(cfg, tgtConn, targetTable)
+
 	// Execute post-SQL (legacy)
 	if err := executeSQL(t, tgtConn, cfg.Target.Options.PostSQL, "post"); err != nil {
 		err = g.Error(err, "error executing %s-sql", "post")
@@ -628,6 +634,9 @@ func (t *TaskExecution) writeToDbDirectly(cfg *Config, df *iop.Dataflow, tgtConn
 
 	// Apply schema migration attributes (foreign keys, indexes) after commit
 	applySchemaAttributes(cfg, tgtConn, targetTable, df.Columns)
+
+	// Apply table comment from stream description (e.g. for Redshift)
+	applyTableComment(cfg, tgtConn, targetTable)
 
 	// Handle empty data case
 	if cnt == 0 {
@@ -1167,4 +1176,24 @@ func executeSQL(t *TaskExecution, tgtConn database.Connection, sqlStatements *st
 		return err
 	}
 	return nil
+}
+
+// applyTableComment sets a COMMENT ON TABLE for Redshift targets when the
+// replication stream has a description configured.
+func applyTableComment(cfg *Config, tgtConn database.Connection, targetTable database.Table) {
+	if cfg.ReplicationStream == nil || cfg.ReplicationStream.Description == "" {
+		return
+	}
+	if tgtConn.GetType() != dbio.TypeDbRedshift {
+		return
+	}
+
+	// Escape single quotes in the description for SQL safety
+	description := strings.ReplaceAll(cfg.ReplicationStream.Description, "'", "''")
+	commentSQL := g.F("COMMENT ON TABLE %s IS '%s'", targetTable.FullName(), description)
+
+	g.Debug("applying table comment on %s", targetTable.FullName())
+	if _, err := tgtConn.Exec(commentSQL); err != nil {
+		g.Warn("could not set table comment on %s: %v", targetTable.FullName(), err)
+	}
 }
